@@ -20,15 +20,6 @@ jobs:
         with:
           lfs: false
 
-      - name: Setup Python 3.11 (64-bit)
-        uses: actions/setup-python@v5
-        with:
-          python-version: '3.11'
-          architecture: 'x64'
-
-      - name: Install pycryptodome
-        run: pip install pycryptodome
-
       - name: Download split parts from Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -56,54 +47,93 @@ jobs:
           Write-Host "Reassembled: $actual bytes (expected $expected, parts: $($parts.Count))"
           if ($actual -ne $expected) { throw "Size mismatch: $actual vs $expected" }
 
-      - name: Get valid Oodle DLL
+      - name: Get repak
         shell: pwsh
         run: |
-          $old = "user_extraction_kit\oo2core_9_win64.dll"
-          $url = "https://github.com/WorkingRobot/OodleUE/raw/refs/heads/main/Engine/Source/Programs/Shared/EpicGames.Oodle/Sdk/2.9.10/win/redist/oo2core_9_win64.dll"
-          Invoke-WebRequest -Uri $url -OutFile "oo2core_9_win64.dll"
-          $size = (Get-Item "oo2core_9_win64.dll").Length
-          $hash = (Get-FileHash "oo2core_9_win64.dll" -Algorithm SHA256).Hash
-          Write-Host "New DLL: $size bytes, SHA256 $hash"
-          if (-not $hash.ToLower().StartsWith("6f5d41a7")) {
-            Write-Warning "SHA256 does not start with 6f5d41a7 (hash expected by repak)"
+          $exe = $null
+          try {
+            Invoke-WebRequest -Uri "https://github.com/trumank/repak/releases/latest/download/repak_cli-x86_64-pc-windows-msvc.zip" -OutFile repak.zip
+            Expand-Archive repak.zip -DestinationPath repak_tool -Force
+            $exe = Get-ChildItem repak_tool -Recurse -Filter repak.exe | Select-Object -First 1
+          } catch {
+            Write-Host "Prebuilt download failed: $_"
           }
-          $head = [System.IO.File]::ReadAllBytes("oo2core_9_win64.dll")[0..1]
-          if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
-            throw "Downloaded file is not a PE file (no MZ header)"
+          if (-not $exe) {
+            Write-Host "Building repak_cli from source (takes a few minutes)..."
+            cargo install repak_cli --locked --root repak_tool
+            if ($LASTEXITCODE -ne 0) { throw "cargo install repak_cli failed" }
+            $exe = Get-ChildItem repak_tool -Recurse -Filter repak.exe | Select-Object -First 1
           }
-          Copy-Item "oo2core_9_win64.dll" $old -Force
-          Copy-Item "oo2core_9_win64.dll" "$env:pythonLocation\oo2core_9_win64.dll" -Force
+          if (-not $exe) { throw "repak.exe not found" }
+          Write-Host "repak: $($exe.FullName)"
+          "REPAK=$($exe.FullName)" | Add-Content -Path $env:GITHUB_ENV
+          & $exe.FullName --version
 
-      - name: Check Oodle DLL
+      - name: Inspect pak (info + list)
+        shell: pwsh
         run: |
-          python -c "import ctypes, os; ctypes.CDLL(os.path.abspath('user_extraction_kit/oo2core_9_win64.dll')); print('OK full path'); ctypes.CDLL('oo2core_9_win64.dll'); print('OK bare name')"
-        shell: cmd
+          $pak = "extracted_PC\Paks\pakchunk2-WindowsNoEditor_9-GV-RU_P.pak"
+          Write-Host "=== repak info ==="
+          & $env:REPAK info $pak
 
-      - name: Extract ALL Russian .wem from PC pakchunk2
+          Write-Host "=== list without key ==="
+          $out = & $env:REPAK list $pak 2>&1
+          if ($LASTEXITCODE -ne 0) {
+            Write-Host "list without key failed:"
+            $out | Select-Object -First 5 | ForEach-Object { Write-Host $_ }
+            $m = Select-String -Path "user_extraction_kit\extract_all_russian_wem_from_pc.py" -Pattern 'fromhex\("([0-9A-Fa-f]{64})"\)'
+            if (-not $m) { throw "Pak is not readable without a key and no key found in the script" }
+            $key = "0x" + $m.Matches[0].Groups[1].Value
+            "REPAK_KEY=$key" | Add-Content -Path $env:GITHUB_ENV
+            Write-Host "=== list with key from script ==="
+            $out = & $env:REPAK --aes-key $key list $pak 2>&1
+            if ($LASTEXITCODE -ne 0) {
+              $out | Select-Object -First 5 | ForEach-Object { Write-Host $_ }
+              throw "list with the script key failed too"
+            }
+          }
+
+          $files = @($out | ForEach-Object { "$_" })
+          $files | Set-Content pak_list.txt
+          Write-Host "Files in pak: $($files.Count)"
+          Write-Host "By extension:"
+          $files | ForEach-Object { [System.IO.Path]::GetExtension($_).ToLower() } |
+            Group-Object | Sort-Object Count -Descending | Select-Object -First 15 |
+            ForEach-Object { Write-Host ("  {0,-10} {1}" -f $_.Name, $_.Count) }
+          Write-Host "First 30 entries:"
+          $files | Select-Object -First 30 | ForEach-Object { Write-Host $_ }
+
+      - name: Unpack pakchunk2
+        shell: pwsh
         run: |
-          python user_extraction_kit\extract_all_russian_wem_from_pc.py
-        shell: cmd
+          $pak = "extracted_PC\Paks\pakchunk2-WindowsNoEditor_9-GV-RU_P.pak"
+          $keyArgs = @()
+          if ($env:REPAK_KEY) { $keyArgs = @("--aes-key", $env:REPAK_KEY) }
+          & $env:REPAK @keyArgs unpack -o unpacked_pakchunk2 $pak
+          if ($LASTEXITCODE -ne 0) { throw "repak unpack failed with exit code $LASTEXITCODE" }
 
       - name: Show results summary
         if: always()
         shell: pwsh
         run: |
-          if (Test-Path "extracted_russian_wem_all") {
-            $files = @(Get-ChildItem "extracted_russian_wem_all" -File -Recurse)
+          if (Test-Path "unpacked_pakchunk2") {
+            $files = @(Get-ChildItem "unpacked_pakchunk2" -File -Recurse)
             $size = ($files | Measure-Object -Property Length -Sum).Sum
-            Write-Host "WEM: $($files.Count) files, $([math]::Round($size/1MB, 2)) MB"
-            $files | Group-Object Extension | ForEach-Object { Write-Host "  $($_.Name): $($_.Count)" }
+            Write-Host "UNPACKED: $($files.Count) files, $([math]::Round($size/1MB, 2)) MB"
+            $files | Group-Object Extension | Sort-Object Count -Descending | Select-Object -First 15 |
+              ForEach-Object { Write-Host ("  {0,-10} {1}" -f $_.Name, $_.Count) }
           } else {
-            Write-Host "WEM: folder not created"
+            Write-Host "UNPACKED: folder not created"
           }
 
-      - name: Upload extracted .wem
+      - name: Upload unpacked files
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: extracted-russian-wem
-          path: extracted_russian_wem_all
+          name: extracted-pakchunk2
+          path: |
+            unpacked_pakchunk2
+            pak_list.txt
           retention-days: 7
           compression-level: 0
           if-no-files-found: warn
@@ -112,9 +142,9 @@ jobs:
         if: always()
         shell: pwsh
         run: |
-          $w = 0
-          if (Test-Path "extracted_russian_wem_all") {
-            $w = @(Get-ChildItem "extracted_russian_wem_all" -File -Recurse).Count
+          $n = 0
+          if (Test-Path "unpacked_pakchunk2") {
+            $n = @(Get-ChildItem "unpacked_pakchunk2" -File -Recurse).Count
           }
-          Write-Host "wem=$w"
-          if ($w -eq 0) { throw "Nothing extracted: wem=$w" }
+          Write-Host "unpacked files=$n"
+          if ($n -eq 0) { throw "Nothing extracted" }
