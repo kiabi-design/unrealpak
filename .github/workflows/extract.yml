@@ -59,12 +59,35 @@ jobs:
           dir user_extraction_kit\
         shell: cmd
 
+      - name: Get valid Oodle DLL
+        shell: pwsh
+        run: |
+          $old = "user_extraction_kit\oo2core_9_win64.dll"
+          if (Test-Path $old) {
+            Write-Host "Old DLL size: $((Get-Item $old).Length) bytes, first 16 bytes:"
+            Format-Hex -Path $old -Count 16
+          }
+          $url = "https://github.com/WorkingRobot/OodleUE/raw/refs/heads/main/Engine/Source/Programs/Shared/EpicGames.Oodle/Sdk/2.9.10/win/redist/oo2core_9_win64.dll"
+          Invoke-WebRequest -Uri $url -OutFile "oo2core_9_win64.dll"
+          $size = (Get-Item "oo2core_9_win64.dll").Length
+          $hash = (Get-FileHash "oo2core_9_win64.dll" -Algorithm SHA256).Hash
+          Write-Host "New DLL: $size bytes, SHA256 $hash"
+          if (-not $hash.ToLower().StartsWith("6f5d41a7")) {
+            Write-Warning "SHA256 does not start with 6f5d41a7 (hash expected by repak)"
+          }
+          $head = [System.IO.File]::ReadAllBytes("oo2core_9_win64.dll")[0..1]
+          if ($head[0] -ne 0x4D -or $head[1] -ne 0x5A) {
+            throw "Downloaded file is not a PE file (no MZ header)"
+          }
+          Copy-Item "oo2core_9_win64.dll" $old -Force
+          Copy-Item "oo2core_9_win64.dll" "$env:pythonLocation\oo2core_9_win64.dll" -Force
+          Write-Host "DLL copied to user_extraction_kit and $env:pythonLocation"
+
       - name: Check Oodle DLL
         run: |
           dir user_extraction_kit\oo2core_9_win64.dll
-          python -c "import ctypes; dll = ctypes.CDLL('user_extraction_kit/oo2core_9_win64.dll'); print('DLL loaded OK')"
+          python -c "import ctypes, os; ctypes.CDLL(os.path.abspath('user_extraction_kit/oo2core_9_win64.dll')); print('OK full path'); ctypes.CDLL('oo2core_9_win64.dll'); print('OK bare name')"
         shell: cmd
-        continue-on-error: true
 
       - name: Extract Russian .uassets from PC pakchunk0
         run: |
