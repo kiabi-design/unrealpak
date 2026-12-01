@@ -41,16 +41,32 @@ jobs:
           dir extracted_PC\Paks\*.part*
         shell: cmd
 
-      - name: Reassemble split pakchunk2 files (from repo root)
+      - name: Reassemble pakchunk2 from parts
+        shell: pwsh
         run: |
-          python reassemble_parts.py
-        shell: cmd
+          $dir = "extracted_PC\Paks"
+          $name = "pakchunk2-WindowsNoEditor_9-GV-RU_P.pak"
+          $out = Join-Path (Get-Location) (Join-Path $dir $name)
+          $parts = Get-ChildItem -Path $dir -Filter "$name.part*" | Sort-Object Name
+          if ($parts.Count -eq 0) { throw "No parts found in $dir" }
+          $expected = ($parts | Measure-Object -Property Length -Sum).Sum
+          $o = [System.IO.File]::Create($out)
+          try {
+            foreach ($p in $parts) {
+              $i = [System.IO.File]::OpenRead($p.FullName)
+              try { $i.CopyTo($o, 4MB) } finally { $i.Dispose() }
+              Write-Host "added $($p.Name) ($($p.Length) bytes)"
+            }
+          } finally { $o.Dispose() }
+          $actual = (Get-Item $out).Length
+          Write-Host "Reassembled: $actual bytes (expected $expected, parts: $($parts.Count))"
+          if ($actual -ne $expected) { throw "Size mismatch: $actual vs $expected" }
 
       - name: Find pak files
         if: always()
         shell: pwsh
         run: |
-          Get-ChildItem -Path . -Recurse -Include *.pak,*.part* -File -ErrorAction SilentlyContinue |
+          Get-ChildItem -Path . -Recurse -Include *.pak,*.part*,*.ucas,*.utoc -File -ErrorAction SilentlyContinue |
             Sort-Object Length -Descending |
             ForEach-Object { "{0,15:N0}  {1}" -f $_.Length, (Resolve-Path -Relative $_.FullName) }
 
@@ -145,13 +161,32 @@ jobs:
         run: |
           cd user_extraction_kit
           if (Test-Path "extracted_russian_uassets") {
-            $count = (Get-ChildItem "extracted_russian_uassets" -File).Count
-            $size = (Get-ChildItem "extracted_russian_uassets" -File | Measure-Object -Property Length -Sum).Sum
+            $count = (Get-ChildItem "extracted_russian_uassets" -File -Recurse).Count
+            $size = (Get-ChildItem "extracted_russian_uassets" -File -Recurse | Measure-Object -Property Length -Sum).Sum
             Write-Host "UASSETS: $count files, $([math]::Round($size/1MB, 2)) MB"
+          } else {
+            Write-Host "UASSETS: folder not created"
           }
           if (Test-Path "extracted_russian_wem_all") {
-            $count = (Get-ChildItem "extracted_russian_wem_all" -File).Count
-            $size = (Get-ChildItem "extracted_russian_wem_all" -File | Measure-Object -Property Length -Sum).Sum
+            $count = (Get-ChildItem "extracted_russian_wem_all" -File -Recurse).Count
+            $size = (Get-ChildItem "extracted_russian_wem_all" -File -Recurse | Measure-Object -Property Length -Sum).Sum
             Write-Host "WEM: $count files, $([math]::Round($size/1MB, 2)) MB"
+          } else {
+            Write-Host "WEM: folder not created"
           }
         shell: pwsh
+
+      - name: Fail if nothing extracted
+        if: always()
+        shell: pwsh
+        run: |
+          $w = 0
+          $u = 0
+          if (Test-Path "user_extraction_kit\extracted_russian_wem_all") {
+            $w = (Get-ChildItem "user_extraction_kit\extracted_russian_wem_all" -File -Recurse).Count
+          }
+          if (Test-Path "user_extraction_kit\extracted_russian_uassets") {
+            $u = (Get-ChildItem "user_extraction_kit\extracted_russian_uassets" -File -Recurse).Count
+          }
+          Write-Host "wem=$w uassets=$u"
+          if ($w -eq 0 -or $u -eq 0) { throw "Nothing extracted: wem=$w uassets=$u" }
