@@ -46,12 +46,13 @@ jobs:
           python reassemble_parts.py
         shell: cmd
 
-      - name: Check reassembled
+      - name: Find pak files
+        if: always()
+        shell: pwsh
         run: |
-          dir extracted_PC\Paks\pakchunk2-WindowsNoEditor_9-GV-RU_P.pak
-        shell: cmd
-        working-directory: ${{ github.workspace }}
-        continue-on-error: true
+          Get-ChildItem -Path . -Recurse -Include *.pak,*.part* -File -ErrorAction SilentlyContinue |
+            Sort-Object Length -Descending |
+            ForEach-Object { "{0,15:N0}  {1}" -f $_.Length, (Resolve-Path -Relative $_.FullName) }
 
       - name: Verify PC mod files exist
         run: |
@@ -98,8 +99,10 @@ jobs:
       - name: Extract ALL Russian .wem from PC pakchunk2
         if: always()
         run: |
-          cd user_extraction_kit
-          python extract_all_russian_wem_from_pc.py
+          python user_extraction_kit\extract_all_russian_wem_from_pc.py
+          set RC=%ERRORLEVEL%
+          if exist extracted_russian_wem_all move extracted_russian_wem_all user_extraction_kit\
+          exit /b %RC%
         shell: cmd
 
       - name: Package extracted .uassets
