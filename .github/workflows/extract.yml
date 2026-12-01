@@ -6,89 +6,79 @@ on:
     paths:
       - '.github/workflows/extract.yml'
 
+permissions:
+  contents: read
+
 jobs:
   extract:
     runs-on: windows-latest
     timeout-minutes: 60
-    
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
           lfs: false
-      
+
       - name: Setup Python 3.11 (64-bit)
         uses: actions/setup-python@v5
         with:
           python-version: '3.11'
           architecture: 'x64'
-      
+
       - name: Install pycryptodome
         run: pip install pycryptodome
-      
+
       - name: Download split parts from Release
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           gh release download v1.0-split-parts --repo kiabi-design/unrealpak --dir extracted_PC/Paks/ --pattern "*.part*"
         shell: pwsh
-      
+
       - name: List downloaded parts
         run: |
           dir extracted_PC\Paks\*.part*
         shell: cmd
-      
+
       - name: Reassemble split pakchunk2 files (from repo root)
         run: |
           python reassemble_parts.py
         shell: cmd
-      
+
       - name: Check reassembled
         run: |
           dir extracted_PC\Paks\pakchunk2-WindowsNoEditor_9-GV-RU_P.pak
         shell: cmd
         working-directory: ${{ github.workspace }}
         continue-on-error: true
-      
+
       - name: Verify PC mod files exist
         run: |
           dir extracted_PC\Paks\
           dir user_extraction_kit\
         shell: cmd
-      
+
       - name: Check Oodle DLL
         run: |
           dir user_extraction_kit\oo2core_9_win64.dll
           python -c "import ctypes; dll = ctypes.CDLL('user_extraction_kit/oo2core_9_win64.dll'); print('DLL loaded OK')"
         shell: cmd
         continue-on-error: true
-      
-      - name: Extract Russian .uassets from PC pakchunk0 (with debug)
-        run: |
-          cd user_extraction_kit
-          python -c "
-import sys
-sys.path.insert(0, '.')
-import extract_russian_uassets_from_pc
-print('Script loaded OK')
-"
-        shell: cmd
-        continue-on-error: true
-      
+
       - name: Extract Russian .uassets from PC pakchunk0
         run: |
           cd user_extraction_kit
           python extract_russian_uassets_from_pc.py
         shell: cmd
-        continue-on-error: true
-      
+
       - name: Extract ALL Russian .wem from PC pakchunk2
+        if: always()
         run: |
           cd user_extraction_kit
           python extract_all_russian_wem_from_pc.py
         shell: cmd
-        continue-on-error: true
-      
+
       - name: Package extracted .uassets
         if: always()
         run: |
@@ -100,7 +90,7 @@ print('Script loaded OK')
             Write-Host "WARNING: extracted_russian_uassets not found"
           }
         shell: pwsh
-      
+
       - name: Package extracted .wem
         if: always()
         run: |
@@ -112,8 +102,9 @@ print('Script loaded OK')
             Write-Host "WARNING: extracted_russian_wem_all not found"
           }
         shell: pwsh
-      
+
       - name: Upload artifacts
+        if: always()
         uses: actions/upload-artifact@v4
         with:
           name: extracted-russian-assets
@@ -121,7 +112,8 @@ print('Script loaded OK')
             user_extraction_kit/extracted_russian_uassets.zip
             user_extraction_kit/extracted_russian_wem_all.zip
           retention-days: 7
-      
+          if-no-files-found: warn
+
       - name: Show results summary
         if: always()
         run: |
