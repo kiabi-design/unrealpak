@@ -69,7 +69,7 @@ jobs:
           "REPAK=$($exe.FullName)" | Add-Content -Path $env:GITHUB_ENV
           & $exe.FullName --version
 
-      - name: Inspect pak (info + list)
+      - name: Inspect PC pak (info + list)
         shell: pwsh
         run: |
           $pak = "extracted_PC\Paks\pakchunk2-WindowsNoEditor_9-GV-RU_P.pak"
@@ -92,59 +92,160 @@ jobs:
               throw "list with the script key failed too"
             }
           }
-
           $files = @($out | ForEach-Object { "$_" })
           $files | Set-Content pak_list.txt
-          Write-Host "Files in pak: $($files.Count)"
-          Write-Host "By extension:"
-          $files | ForEach-Object { [System.IO.Path]::GetExtension($_).ToLower() } |
-            Group-Object | Sort-Object Count -Descending | Select-Object -First 15 |
-            ForEach-Object { Write-Host ("  {0,-10} {1}" -f $_.Name, $_.Count) }
-          Write-Host "First 30 entries:"
-          $files | Select-Object -First 30 | ForEach-Object { Write-Host $_ }
+          Write-Host "Files in PC pak: $($files.Count)"
 
-      - name: Unpack pakchunk2
+      - name: Unpack PC pakchunk2
         shell: pwsh
         run: |
           $pak = "extracted_PC\Paks\pakchunk2-WindowsNoEditor_9-GV-RU_P.pak"
           $keyArgs = @()
           if ($env:REPAK_KEY) { $keyArgs = @("--aes-key", $env:REPAK_KEY) }
           & $env:REPAK @keyArgs unpack -o unpacked_pakchunk2 $pak
-          if ($LASTEXITCODE -ne 0) { throw "repak unpack failed with exit code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { throw "repak unpack (PC) failed with exit code $LASTEXITCODE" }
 
-      - name: Show results summary
-        if: always()
+      - name: Download original PS4 pakchunk2
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         shell: pwsh
         run: |
-          if (Test-Path "unpacked_pakchunk2") {
-            $files = @(Get-ChildItem "unpacked_pakchunk2" -File -Recurse)
-            $size = ($files | Measure-Object -Property Length -Sum).Sum
-            Write-Host "UNPACKED: $($files.Count) files, $([math]::Round($size/1MB, 2)) MB"
-            $files | Group-Object Extension | Sort-Object Count -Descending | Select-Object -First 15 |
-              ForEach-Object { Write-Host ("  {0,-10} {1}" -f $_.Name, $_.Count) }
-          } else {
-            Write-Host "UNPACKED: folder not created"
+          gh release download v1.0-split-parts --repo kiabi-design/unrealpak --dir ps4_orig --pattern "pakchunk2-ps4.pak"
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path "ps4_orig\pakchunk2-ps4.pak")) {
+            throw "pakchunk2-ps4.pak not found in release v1.0-split-parts"
           }
+          Write-Host "PS4 pak size: $((Get-Item 'ps4_orig\pakchunk2-ps4.pak').Length) bytes"
 
-      - name: Upload unpacked files
+      - name: List and unpack PS4 pak
+        shell: pwsh
+        run: |
+          $pak = "ps4_orig\pakchunk2-ps4.pak"
+          Write-Host "=== repak info (PS4) ==="
+          & $env:REPAK info $pak
+
+          $keys = @($null)
+          if ($env:REPAK_KEY) { $keys += $env:REPAK_KEY }
+          $m = Select-String -Path "user_extraction_kit\extract_all_russian_wem_from_pc.py" -Pattern 'fromhex\("([0-9A-Fa-f]{64})"\)'
+          if ($m) { $keys += ("0x" + $m.Matches[0].Groups[1].Value) }
+
+          $good = @()
+          $found = $false
+          foreach ($k in $keys) {
+            $ka = @()
+            if ($k) { $ka = @("--aes-key", $k) }
+            $listing = & $env:REPAK @ka list $pak 2>&1
+            if ($LASTEXITCODE -eq 0) { $good = $ka; $found = $true; break }
+            Write-Host "list failed (with key: $([bool]$k)):"
+            $listing | Select-Object -First 2 | ForEach-Object { Write-Host $_ }
+          }
+          if (-not $found) { throw "PS4 pak is not readable with any known key" }
+
+          $listing | ForEach-Object { "$_" } | Set-Content ps4_pak_list.txt
+          Write-Host "PS4 pak entries: $(@($listing).Count)"
+          & $env:REPAK @good unpack -o unpacked_ps4 $pak
+          if ($LASTEXITCODE -ne 0) { throw "repak unpack (PS4) failed with exit code $LASTEXITCODE" }
+
+      - name: Compare PC dub with original PS4 pak
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          @'
+          import os, re, struct, shutil, collections, statistics
+
+          PC = "unpacked_pakchunk2"
+          PS4 = "unpacked_ps4"
+
+          def walk_wem(root):
+              d = {}
+              for dp, dn, fn in os.walk(root):
+                  for f in fn:
+                      m = re.match(r"(\d+)\.wem$", f, re.I)
+                      if m:
+                          d.setdefault(int(m.group(1)), []).append(os.path.join(dp, f))
+              return d
+
+          def ext_hist(root):
+              c = collections.Counter()
+              for dp, dn, fn in os.walk(root):
+                  for f in fn:
+                      c[os.path.splitext(f)[1].lower()] += 1
+              return c
+
+          pc = walk_wem(PC)
+          ps4 = walk_wem(PS4)
+          print("PS4 pak extensions:", dict(ext_hist(PS4).most_common(8)))
+          print("PS4 wem files:", sum(len(v) for v in ps4.values()), "unique ids:", len(ps4))
+          for k, v in collections.Counter(os.path.relpath(os.path.dirname(p), PS4) for v in ps4.values() for p in v).most_common(6):
+              print("  PS4 folder:", k, v)
+          print("PC wem files:", sum(len(v) for v in pc.values()), "unique ids:", len(pc))
+          for k, v in collections.Counter(os.path.relpath(os.path.dirname(p), PC) for v in pc.values() for p in v).most_common(3):
+              print("  PC folder:", k, v)
+
+          both = sorted(set(pc) & set(ps4))
+          print("ids in both:", len(both), " PC only:", len(set(pc) - set(ps4)), " PS4 only:", len(set(ps4) - set(pc)))
+
+          banks = [os.path.join(dp, f) for dp, dn, fn in os.walk(PS4) for f in fn if f.lower().endswith(".bnk")]
+          print("PS4 .bnk files:", len(banks), " total MB:", round(sum(os.path.getsize(b) for b in banks) / 1e6, 1))
+          for b in sorted(banks, key=os.path.getsize, reverse=True)[:5]:
+              print("  bank:", os.path.relpath(b, PS4), os.path.getsize(b))
+
+          def pick(d, i):
+              return d[i][0]
+
+          rat = []
+          for i in both:
+              a = os.path.getsize(pick(pc, i))
+              b = os.path.getsize(pick(ps4, i))
+              if a:
+                  rat.append(b / float(a))
+          if rat:
+              rat.sort()
+              print("PS4/PC size ratio: median %.2f p10 %.2f p90 %.2f n=%d" % (statistics.median(rat), rat[len(rat) // 10], rat[len(rat) * 9 // 10], len(rat)))
+
+          def tag(path):
+              with open(path, "rb") as f:
+                  h = f.read(48)
+              if len(h) < 22:
+                  return ("?", "?")
+              magic = h[:4]
+              fmt = ">H" if magic == b"RIFX" else "<H"
+              return (magic.decode("latin1"), "0x%04X" % struct.unpack(fmt, h[20:22])[0])
+
+          def tag_hist(d, ids):
+              return dict(collections.Counter(tag(d[i][0]) for i in ids[:400]))
+
+          print("PC  tags (magic, format) over first 400 common ids:", tag_hist(pc, both))
+          print("PS4 tags (magic, format) over first 400 common ids:", tag_hist(ps4, both))
+
+          os.makedirs("samples", exist_ok=True)
+          for i in both[:3]:
+              shutil.copy(pick(pc, i), os.path.join("samples", "pc_%d.wem" % i))
+              shutil.copy(pick(ps4, i), os.path.join("samples", "ps4_%d.wem" % i))
+              print("sample", i, "PC bytes", os.path.getsize(pick(pc, i)), "PS4 bytes", os.path.getsize(pick(ps4, i)))
+          '@ | Set-Content -Path compare_ids.py -Encoding utf8
+          python compare_ids.py 2>&1 | Tee-Object -FilePath compare_report.txt
+
+      - name: Upload analysis report
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: extracted-pakchunk2
+          name: ps4-analysis
           path: |
-            unpacked_pakchunk2
+            compare_report.txt
+            ps4_pak_list.txt
             pak_list.txt
+            samples
           retention-days: 7
-          compression-level: 0
           if-no-files-found: warn
 
       - name: Fail if nothing extracted
         if: always()
         shell: pwsh
         run: |
-          $n = 0
-          if (Test-Path "unpacked_pakchunk2") {
-            $n = @(Get-ChildItem "unpacked_pakchunk2" -File -Recurse).Count
-          }
-          Write-Host "unpacked files=$n"
-          if ($n -eq 0) { throw "Nothing extracted" }
+          $pc = 0
+          $ps = 0
+          if (Test-Path "unpacked_pakchunk2") { $pc = @(Get-ChildItem "unpacked_pakchunk2" -File -Recurse).Count }
+          if (Test-Path "unpacked_ps4") { $ps = @(Get-ChildItem "unpacked_ps4" -File -Recurse).Count }
+          Write-Host "unpacked PC files=$pc, PS4 files=$ps"
+          if ($pc -eq 0 -or $ps -eq 0) { throw "Nothing extracted: pc=$pc ps4=$ps" }
