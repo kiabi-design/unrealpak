@@ -1,0 +1,66 @@
+name: Check PS4 pak
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - '.github/workflows/check_ps4_pak.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: windows-latest
+    timeout-minutes: 20
+
+    steps:
+      - name: List release assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          $j = gh release view v1.0-split-parts --repo kiabi-design/unrealpak --json assets | ConvertFrom-Json
+          $j.assets | ForEach-Object { "{0,15:N0}  {1}" -f $_.size, $_.name }
+
+      - name: Download PS4 file
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: pwsh
+        run: |
+          gh release download v1.0-split-parts --repo kiabi-design/unrealpak --dir ps4_orig --pattern "pakchunk2-ps4*"
+          if ($LASTEXITCODE -ne 0) { throw "no asset matching pakchunk2-ps4* in release v1.0-split-parts" }
+          Get-ChildItem ps4_orig | ForEach-Object { "{0,15:N0}  {1}" -f $_.Length, $_.Name }
+
+      - name: Check pak footer
+        shell: pwsh
+        env:
+          PYTHONIOENCODING: utf-8
+        run: |
+          @'
+          import glob, os, struct
+
+          MAGIC = struct.pack("<I", 0x5A6F12E1)
+          for p in sorted(glob.glob(os.path.join("ps4_orig", "*"))):
+              size = os.path.getsize(p)
+              print("FILE:", p, "size:", size, "bytes")
+              with open(p, "rb") as f:
+                  head = f.read(8)
+                  f.seek(max(0, size - 400))
+                  tail = f.read()
+              print("  starts with:", head.hex(), "(zip)" if head[:2] == b"PK" else "")
+              pos = tail.rfind(MAGIC)
+              if pos < 0:
+                  print("  pak magic NOT found in the last 400 bytes")
+                  continue
+              print("  pak magic found, bytes from end of file:", len(tail) - pos)
+              ver, idx_off, idx_size = struct.unpack("<IQQ", tail[pos + 4:pos + 24])
+              print("  footer version:", ver)
+              print("  index offset:", idx_off, " index size:", idx_size)
+              print("  index end (offset+size):", idx_off + idx_size, " file size:", size)
+              print("  index fits inside file:", idx_off + idx_size <= size)
+              print("  bytes between index end and file end:", size - (idx_off + idx_size))
+              if pos >= 1:
+                  print("  byte before magic (encrypted-index flag):", tail[pos - 1])
+          '@ | Set-Content -Path check_pak.py -Encoding utf8
+          python check_pak.py
